@@ -1,5 +1,6 @@
 import json
 import csv
+import configparser
 import os
 import ctypes
 import re
@@ -20,12 +21,13 @@ from collections import Counter
 from urllib.parse import urlsplit
 from urllib.error import URLError
 from queue import Empty, Queue
-from threading import Thread
+from threading import Event, Thread
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from uuid import uuid4
 from datetime import datetime
-from hashlib import file_digest
+from hashlib import file_digest, sha256
+from functools import lru_cache
 from http.client import HTTPException
 from ctypes import wintypes
 from urllib.request import Request, urlopen
@@ -36,6 +38,7 @@ if not getattr(sys, "frozen", False):
 from catalog_tab import CatalogTab, catalog_art
 from color_tab import DRAWING_TOOLS, ColorTab
 from favorite_notifications import APP_ID, DEFAULT_NOTIFICATION_SETTINGS, flash_taskbar, notify_favorites
+from game_update_check import GameUpdateCheck, check_game_assets, game_startup_message
 from ocean_ui import OCEAN, PANEL, RARITIES, RARITY_COLORS, TEXT, WATER, ocean_style, rounded_image, game_notebook_frame
 from season_tab import GameData, SeasonTab, load_automation_icons, load_grade_icon, load_install_fish, load_season_art
 
@@ -190,29 +193,17 @@ def find_game():
 
 
 UNITY_LIBRARIES = "https://unity.bepinex.dev/libraries/"
+DOORSTOP_CONFIG = "doorstop_config.ini"
+MODULE_PATH = Path("BepInEx/plugins/PCFishInternal.dll")
+GAME_ASSEMBLY = Path("GameAssembly.dll")
+GAME_METADATA = Path("PCFish_Data/il2cpp_data/Metadata/global-metadata.dat")
 
 
-def unity_cache_archive(game):
-    bepinex = game / "BepInEx"
-    config = bepinex / "config" / "BepInEx.cfg"
-    directory = bepinex / "unity-libs"
-    for path in (bepinex, config.parent, config, directory):
-        if path.exists() and path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-            return None
-    if config.exists():
-        section = ""
-        for line in config.read_text(encoding="utf-8-sig").splitlines():
-            line = line.strip()
-            if line.startswith("[") and line.endswith("]"):
-                section = line[1:-1]
-            if section != "IL2CPP":
-                continue
-            key, _, value = line.partition("=")
-            defaults = {"UnityBaseLibrariesSource": UNITY_LIBRARIES + "{VERSION}.zip",
-                        "IL2CPPInteropAssembliesPath": "{BepInEx}"}
-            if key.strip() in defaults and value.strip() != defaults[key.strip()]:
-                return None
+def is_reparse_point(path):
+    return bool(path.exists() and path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
+
+def unity_version(game):
     version = ctypes.windll.version
     dll = str(game / "UnityPlayer.dll")
     size = version.GetFileVersionInfoSizeW(dll, None)
@@ -222,10 +213,32 @@ def unity_cache_archive(game):
             info, "\\", ctypes.byref(data), ctypes.byref(length)) or length.value < 16:
         raise ValueError("Unity 버전을 확인할 수 없습니다.")
     _, _, high, low = (wintypes.DWORD * 4).from_address(data.value)
-    archive = directory / f"{high >> 16}.{high & 0xffff}.{low >> 16}.zip"
-    if archive.exists() and archive.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+    return f"{high >> 16}.{high & 0xffff}.{low >> 16}"
+
+
+def uses_default_interop(game):
+    bepinex = game / "BepInEx"
+    config = bepinex / "config" / "BepInEx.cfg"
+    if any(is_reparse_point(path) for path in (bepinex, config.parent, config)):
+        return False
+    settings = configparser.ConfigParser(interpolation=None, strict=False)
+    if config.is_file():
+        with config.open(encoding="utf-8-sig") as stream:
+            settings.read_file(stream)
+    defaults = {
+        "UnityBaseLibrariesSource": UNITY_LIBRARIES + "{VERSION}.zip",
+        "IL2CPPInteropAssembliesPath": "{BepInEx}",
+        "GlobalMetadataPath": "{GameDataPath}/il2cpp_data/Metadata/global-metadata.dat",
+    }
+    return all(settings.get("IL2CPP", key, fallback=value) == value for key, value in defaults.items())
+
+
+def unity_cache_archive(game):
+    directory = game / "BepInEx/unity-libs"
+    if not uses_default_interop(game) or is_reparse_point(directory):
         return None
-    return archive
+    archive = directory / f"{unity_version(game)}.zip"
+    return None if is_reparse_point(archive) else archive
 
 
 def valid_unity_archive(path):
@@ -238,9 +251,14 @@ def valid_unity_archive(path):
 
 def repair_unity_cache(game):
     archive = unity_cache_archive(game)
-    if archive is None or valid_unity_archive(archive):
+    if archive is not None:
+        ensure_unity_archive(archive)
+
+
+def ensure_unity_archive(archive):
+    if valid_unity_archive(archive):
         return
-    archive.parent.mkdir(exist_ok=True)
+    archive.parent.mkdir(parents=True, exist_ok=True)
     staged = archive.with_name(f"{archive.name}.{uuid4().hex}.tmp")
     bundled = installer_asset(archive.name)
     try:
@@ -267,45 +285,189 @@ def installer_asset(name):
     return ASSETS / name
 
 
+@lru_cache(maxsize=1)
+def bundled_doorstop_digest():
+    with zipfile.ZipFile(installer_asset("loader.zip")) as archive:
+        return sha256(archive.read("winhttp.dll")).hexdigest()
+
+
+def owned_doorstop_config(game):
+    path = game / DOORSTOP_CONFIG
+    proxy = game / "winhttp.dll"
+    if not (game / MODULE_PATH).is_file() or not proxy.is_file() or not path.is_file():
+        return None
+    if any(is_reparse_point(item) for item in (game, path, proxy, game / "BepInEx",
+                                               (game / MODULE_PATH).parent, game / MODULE_PATH)):
+        return None
+    if module_digest(proxy) != bundled_doorstop_digest():
+        return None
+    for folder in (game / "BepInEx/plugins", game / "BepInEx/patchers"):
+        if is_reparse_point(folder) or any(dll != game / MODULE_PATH for dll in folder.rglob("*.dll")):
+            return None
+    return read_doorstop_config(path)
+
+
+def read_doorstop_config(path):
+    original = path.read_bytes()
+    general = re.search(rb"(?im)^\[General\][ \t]*\r?$\n([^\[]*)", original)
+    if general is None or not re.search(
+            rb"(?im)^[ \t]*target_assembly[ \t]*=[ \t]*BepInEx[\\/]core[\\/]BepInEx\.Unity\.IL2CPP\.dll[ \t]*\r?$",
+            general[1]):
+        return None
+    enabled = re.search(rb"(?im)^[ \t]*enabled[ \t]*=[ \t]*(true|false)[ \t]*\r?$", general[1])
+    if enabled is None:
+        return None
+    return original, enabled[1].lower() == b"true", general.start(1) + enabled.start(1), general.start(1) + enabled.end(1)
+
+
+def disable_doorstop_by_default(path, config):
+    original, enabled, start, end = config
+    if enabled:
+        temporary = path.with_name(f".{path.name}-{uuid4().hex}.tmp")
+        try:
+            temporary.write_bytes(original[:start] + b"false" + original[end:])
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def steam_launch_state(game):
+    steamapps = game.parent.parent
+    manifest = steamapps / "appmanifest_4842670.acf"
+    if not manifest.is_file():
+        if steamapps.name.casefold() == "steamapps" and game.parent.name.casefold() == "common":
+            raise ValueError("Steam에서 PC FISH 설치가 끝난 뒤 다시 실행해 주세요.")
+        return {}
+    keys = ("installdir", "StateFlags", "buildid", "TargetBuildID", "LauncherPath")
+    values = dict(re.findall(r'"(' + "|".join(keys) + r')"\s+"([^"]*)"', manifest.read_text(encoding="utf-8-sig")))
+    if values.get("installdir", "").casefold() != game.name.casefold():
+        raise ValueError("Steam에서 현재 설치된 PC FISH 폴더를 선택해 주세요.")
+    if (values.get("StateFlags") != "4" or not values.get("buildid", "").isdigit()
+            or values.get("TargetBuildID", "0") not in ("0", values["buildid"])):
+        raise ValueError("Steam에서 PC FISH 업데이트를 완료한 뒤 다시 실행해 주세요.")
+    return values
+
+
+def steam_executable():
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as key:
+            candidate = Path(winreg.QueryValueEx(key, "SteamExe")[0])
+            if candidate.name.casefold() == "steam.exe" and candidate.is_file():
+                return candidate
+    except OSError:
+        pass
+    candidate = DEFAULT_GAME.parents[2] / "steam.exe"
+    if candidate.is_file():
+        return candidate
+    raise ValueError("Steam 실행 파일을 찾을 수 없습니다. Steam을 먼저 실행해 주세요.")
+
+
+def prepare_build_cache(game, state):
+    version = unity_version(game)
+    inputs = [str(game.resolve()).casefold(), state.get("buildid", ""), version,
+              *(module_digest(game / name) for name in (GAME_ASSEMBLY, GAME_METADATA,
+                                                        "BepInEx/core/BepInEx.Unity.IL2CPP.dll"))]
+    key = sha256("\n".join(inputs).encode()).hexdigest()[:24]
+    cache = BRIDGE / "game-interop" / key
+    ensure_unity_archive(cache / "unity-libs" / f"{version}.zip")
+    return cache
+
+
+def launch_game_with_module(game, cancelled):
+    if game_is_running():
+        raise ValueError("PC FISH를 종료한 뒤 PCfishMate에서 다시 실행해 주세요.")
+    state = steam_launch_state(game)
+    config = owned_doorstop_config(game)
+    if config is None:
+        if not cancelled.is_set():
+            os.startfile("steam://rungameid/4842670")
+        return
+    if config[1]:
+        raise ValueError("PCfishMate를 다시 열어 게임 모듈 설정을 갱신해 주세요.")
+    arguments = ["-applaunch", "4842670", "--doorstop-enabled", "true"]
+    if uses_default_interop(game):
+        arguments.extend(("--unhollowed-path", str(prepare_build_cache(game, state))))
+    if steam_launch_state(game) != state:
+        raise ValueError("PC FISH 업데이트가 끝난 뒤 다시 실행해 주세요.")
+    if cancelled.is_set():
+        return
+    if game_is_running():
+        raise ValueError("PC FISH를 종료한 뒤 PCfishMate에서 다시 실행해 주세요.")
+    os.startfile(str(steam_executable()), arguments=subprocess.list2cmdline(arguments))
+
+
 def game_is_running():
-    tasklist = Path(os.environ["SystemRoot"]) / "System32" / "tasklist.exe"
-    processes = subprocess.check_output([str(tasklist), "/FI", "IMAGENAME eq PCFish.exe", "/NH"],
-                                        timeout=5, creationflags=subprocess.CREATE_NO_WINDOW)
-    return b"pcfish.exe" in processes.lower()
+    return bool(game_process_ids())
 
 
-def request_game_close():
+def game_process_ids():
     tasklist = Path(os.environ["SystemRoot"]) / "System32" / "tasklist.exe"
     output = subprocess.check_output(
         [str(tasklist), "/FI", "IMAGENAME eq PCFish.exe", "/FO", "CSV", "/NH"],
         timeout=5, creationflags=subprocess.CREATE_NO_WINDOW,
     ).decode(errors="replace")
-    pids = {int(row[1]) for row in csv.reader(output.splitlines())
+    return {int(row[1]) for row in csv.reader(output.splitlines())
             if len(row) > 1 and row[0].lower() == "pcfish.exe" and row[1].isdigit()}
+
+
+def game_windows():
+    pids = game_process_ids()
+    if not pids:
+        return []
+    windows = []
     user = ctypes.windll.user32
     callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     user.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
-    user.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
     user.IsWindowVisible.argtypes = (wintypes.HWND,)
     user.EnumWindows.argtypes = (callback_type, wintypes.LPARAM)
 
     @callback_type
-    def close_window(window, _):
+    def collect_window(window, _):
         pid = wintypes.DWORD()
         user.GetWindowThreadProcessId(window, ctypes.byref(pid))
         if pid.value in pids and user.IsWindowVisible(window):
-            user.PostMessageW(window, 0x0010, 0, 0)
+            windows.append(window)
         return True
 
-    if not user.EnumWindows(close_window, 0):
+    if not user.EnumWindows(collect_window, 0):
         raise ctypes.WinError()
+    return windows
 
+
+def request_game_close():
+    post = ctypes.windll.user32.PostMessageW
+    post.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+    for window in game_windows():
+        post(window, 0x0010, 0, 0)  # WM_CLOSE
+
+
+def focus_game_window():
+    windows = game_windows()
+    if not windows:
+        return False
+    window = windows[0]
+    user = ctypes.windll.user32
+    user.IsIconic.argtypes = user.SetForegroundWindow.argtypes = (wintypes.HWND,)
+    user.ShowWindowAsync.argtypes = user.FlashWindow.argtypes = (wintypes.HWND, ctypes.c_int)
+    if user.IsIconic(window):
+        user.ShowWindowAsync(window, 9)  # SW_RESTORE
+    if not user.SetForegroundWindow(window):
+        user.FlashWindow(window, True)
+    return True
 
 
 def install_module(game, report=lambda step: None):
     if not (game / "PCFish.exe").is_file() or not (game / "GameAssembly.dll").is_file():
         raise ValueError("PCFish.exe가 있는 게임 폴더를 선택하세요.")
+    steam_launch_state(game)
     if game_is_running():
+        if ready_game(game, allow_legacy_doorstop=True):
+            # Doorstop reads this setting at startup. The loaded module and its caches can stay in use.
+            config = owned_doorstop_config(game)
+            if config is not None:
+                disable_doorstop_by_default(game / DOORSTOP_CONFIG, config)
+            report(90)
+            return
         raise ValueError("게임을 종료한 뒤 모듈을 설치하세요.")
     present = [name for name in LOADER_FILES if (game / name).exists()]
     if present and len(present) != len(LOADER_FILES):
@@ -315,6 +477,11 @@ def install_module(game, report=lambda step: None):
         with tempfile.TemporaryDirectory() as folder:
             with zipfile.ZipFile(installer_asset("loader.zip")) as archive:
                 archive.extractall(folder)
+            doorstop = Path(folder) / DOORSTOP_CONFIG
+            config = read_doorstop_config(doorstop)
+            if config is None:
+                raise ValueError("설치 파일의 게임 로더 설정을 확인할 수 없습니다.")
+            disable_doorstop_by_default(doorstop, config)
             for name in LOADER_FILES:
                 source = Path(folder) / name
                 destination = game / name
@@ -322,6 +489,9 @@ def install_module(game, report=lambda step: None):
                     shutil.copytree(source, destination)
                 else:
                     shutil.copy2(source, destination)
+    config = owned_doorstop_config(game)
+    if config is not None:
+        disable_doorstop_by_default(game / DOORSTOP_CONFIG, config)
     report(50)
     repair_unity_cache(game)
     report(70)
@@ -329,13 +499,16 @@ def install_module(game, report=lambda step: None):
         return
     plugins = game / "BepInEx" / "plugins"
     plugins.mkdir(exist_ok=True)
-    target = plugins / "PCFishInternal.dll"
+    target = game / MODULE_PATH
     staged = plugins / f"PCFishInternal-{uuid4().hex}.tmp"
     try:
         shutil.copy2(installer_asset(target.name), staged)
         staged.replace(target)
     finally:
         staged.unlink(missing_ok=True)
+    config = owned_doorstop_config(game)
+    if config is not None:
+        disable_doorstop_by_default(game / DOORSTOP_CONFIG, config)
     report(90)
     config = game / "BepInEx" / "config" / "BepInEx.cfg"
     config.parent.mkdir(exist_ok=True)
@@ -356,17 +529,20 @@ def module_digest(path):
         return file_digest(stream, "sha256").hexdigest()
 
 
-def ready_game(game, expected_module=None):
+def ready_game(game, expected_module=None, *, allow_legacy_doorstop=False):
     try:
         if not all((game / name).exists() for name in (*LOADER_FILES, "PCFish.exe", "GameAssembly.dll")):
             return False
         if expected_module is None:
             expected_module = module_digest(installer_asset("PCFishInternal.dll"))
-        if module_digest(game / "BepInEx/plugins/PCFishInternal.dll") != expected_module:
+        if module_digest(game / MODULE_PATH) != expected_module:
+            return False
+        config = owned_doorstop_config(game)
+        if config is not None and config[1] and not allow_legacy_doorstop:
             return False
         archive = unity_cache_archive(game)
         return archive is None or valid_unity_archive(archive)
-    except (OSError, ValueError):
+    except (OSError, ValueError, configparser.Error, zipfile.BadZipFile):
         return False
 
 
@@ -386,16 +562,13 @@ def update_module_digest(executable):
 
 
 def season_merge_exclusions(game):
-    assets = (game / "PCFish_Data/resources.assets").read_bytes()
-    tables = re.findall(rb"recipeFishGrade,recipeAmount\r?\n((?:[0-9][^\x00\r\n]+\r?\n?)+)", assets)
-    rows = [row for table in tables for row in re.findall(
-        rb"(?m)^(\d+),(FS\d{5}),\d+,(FS\d{5}),(\d+),\d+", table)]
+    rows = GameData(install=game).recipe_rows
     if not rows:
         raise ValueError("게임에서 시즌 합성 재료 목록을 확인할 수 없습니다.")
     materials = {}
-    for season, _, material, grade in rows:
-        materials.setdefault(int(season), set()).add(f"{material.decode()}:{int(grade)}")
-    return sorted({target.decode() for _, target, _, _ in rows}), {
+    for season, _, _, material, grade, _ in rows:
+        materials.setdefault(season, set()).add(f"{material}:{grade}")
+    return sorted({target for _, target, _, _, _, _ in rows}), {
         season: sorted(values) for season, values in materials.items()
     }
 
@@ -514,7 +687,7 @@ def update_installed_module(root, game):
             label.set("게임 실행 상태를 확인하는 중…")
             window.after(1000, start)
             return
-        if running:
+        if running and not ready_game(game, allow_legacy_doorstop=True):
             label.set("게임 모듈을 갱신하려면 PC FISH를 종료해 주세요.")
             window.after(1000, start)
             return
@@ -798,6 +971,11 @@ class Controller:
         self.available_update = None
         self.command = None
         self.connection_deadline = None
+        self.launch_pending = False
+        self.launch_notice = ""
+        self.launch_cancelled = Event()
+        self.launch_results = Queue()
+        self.game_check = GameUpdateCheck(game, steam_launch_state)
         self.connected = False
         self.incompatible = False
         self.run_id = uuid4().hex
@@ -844,8 +1022,8 @@ class Controller:
         except (OSError, ValueError):
             current_version = None
         self.current_version = current_version
-        ttk.Button(title_bar, text="게임 실행",
-                   command=lambda: os.startfile("steam://rungameid/4842670")).pack(side="right", padx=16)
+        self.game_button = ttk.Button(title_bar, text="게임 실행", width=12, command=self.open_game_window)
+        self.game_button.pack(side="right", padx=16)
         style = ttk.Style(root)
         style.layout("Settings.TButton", [
             ("Button.padding", {"sticky": "nsew", "children": [("Button.label", {"sticky": "nsew"})]}),
@@ -904,6 +1082,7 @@ class Controller:
         self.heart_text = tk.StringVar()
         tk.Label(self.heart_row, textvariable=self.heart_text, bg=PANEL, fg=TEXT,
                  font=("Malgun Gothic", 9), padx=0).pack(side="left")
+        self.game_check_text = tk.StringVar(value="게임 빌드 확인 중…")
         self.automation_images = {}
         self.heart_display = None
         try:
@@ -1103,6 +1282,11 @@ class Controller:
         ttk.Button(panel, text="Windows 알림 설정 열기",
                    command=open_windows_notifications).pack(anchor="w")
         ttk.Separator(panel).pack(fill="x", pady=(18, 12))
+        ttk.Label(panel, text="게임 업데이트 점검", font=("Malgun Gothic", 11, "bold")).pack(anchor="w")
+        ttk.Label(panel, textvariable=self.game_check_text, wraplength=355,
+                  justify="left").pack(anchor="w", pady=(6, 8))
+        ttk.Button(panel, text="다시 확인", command=self.game_check.retry).pack(anchor="w")
+        ttk.Separator(panel).pack(fill="x", pady=(14, 12))
         update_card = tk.Frame(panel, bg=PANEL, highlightthickness=1, highlightbackground=WATER)
         update_card.pack(fill="x")
         update_row = tk.Frame(update_card, bg=PANEL)
@@ -1183,8 +1367,8 @@ class Controller:
         game = Path(self.game_path.get())
         season_ids, material_ids = [], None
         if self.merge_enabled.get() and (season or materials):
-            stamp = (game / "PCFish_Data/resources.assets").stat().st_mtime_ns
-            key = game, stamp
+            info = (game / "PCFish_Data/resources.assets").stat()
+            key = game, info.st_mtime_ns, info.st_size
             if key != self.merge_exclusions_key:
                 self.merge_exclusions = season_merge_exclusions(game)
                 self.merge_exclusions_key = key
@@ -1332,7 +1516,8 @@ class Controller:
         if staged is None:
             return
 
-        if self.pending_module_digest is None or not ready_game(Path(self.game_path.get()), self.pending_module_digest):
+        if self.pending_module_digest is None or not ready_game(
+                Path(self.game_path.get()), self.pending_module_digest, allow_legacy_doorstop=True):
             try:
                 if game_is_running():
                     self.show_update_button("게임 재시작 준비 중")
@@ -1425,8 +1610,9 @@ class Controller:
     def fish_label(self, variant):
         if not variant:
             return "확인되지 않음"
-        if self.catalog and variant in self.catalog.variants:
-            species, rarity, stars = self.catalog.variants[variant]
+        found = self.catalog.variants.get(self.catalog.canonical_variant(variant)) if self.catalog else None
+        if found:
+            species, rarity, stars = found
             name = self.catalog.names.get(species, species)
             grade = f" · {stars}성" if stars else ""
             return f"{name} · {RARITIES[rarity]}{grade}"
@@ -1455,19 +1641,29 @@ class Controller:
                 records = tuple(stream.read().decode("utf-8", errors="replace").splitlines()[-250:])
         except OSError:
             return
-        if not force_history and records == self.last_history and game == self.catalog_path:
+        try:
+            info = (game / "PCFish_Data/resources.assets").stat()
+            catalog_key = game, info.st_mtime_ns, info.st_size
+        except OSError:
+            catalog_key = game, None, None
+        if not force_history and records == self.last_history and catalog_key == self.catalog_path:
             return
         new_records = Counter(records) - Counter(self.last_history)
         self.last_history = records
-        if game != self.catalog_path:
-            self.catalog_path, self.catalog = game, None
+        if catalog_key != self.catalog_path:
+            self.catalog = None
         if records and self.catalog is None:
             try:
                 self.catalog = GameData(install=game)
-            except (OSError, ValueError):
+            except (OSError, ValueError, KeyError):
                 pass
+            else:
+                self.catalog_path = catalog_key
+        else:
+            self.catalog_path = catalog_key
         self.history.delete(*self.history.get_children())
         notifications = []
+        favorites = self.catalog_tab.favorites_for(self.catalog) if self.catalog else set()
         results_only = self.results_only.get()
         for line in reversed(records):
             try:
@@ -1476,9 +1672,11 @@ class Controller:
                 stamp = occurred.strftime("%Y-%m-%d %H:%M:%S")
                 kind, detail = event["Kind"], event["Message"]
                 child = event.get("Child")
+                if isinstance(child, str) and self.catalog:
+                    child = self.catalog.canonical_variant(child)
                 if (new_records[line] and occurred >= self.notifications_started
                         and kind in ("교배 완료", "합성 완료") and isinstance(child, str)
-                        and child in self.catalog_tab.favorites and self.catalog
+                        and child in favorites and self.catalog
                         and child in self.catalog.variants):
                     species, _, stars = self.catalog.variants[child]
                     notifications.append((child, self.catalog.names.get(species, species), stars))
@@ -1558,14 +1756,48 @@ class Controller:
         if self.incompatible:
             self.command = None
             return
+        self.launch_game()
+
+    def open_game_window(self):
         try:
-            os.startfile("steam://rungameid/4842670")
-        except OSError as error:
-            self.command = None
-            self.status.set(f"게임 실행 실패 · {error}")
+            if focus_game_window():
+                if not self.connected and not self.launch_pending and self.connection_deadline is None:
+                    self.launch_notice = "게임이 실행 중이에요 · 모듈 연결이 필요하면 게임을 종료한 뒤 다시 실행하세요."
+                    self.tick_status()
+                return
+        except (OSError, subprocess.SubprocessError):
+            pass
+        self.launch_game()
+
+    def launch_game(self):
+        if self.connected or self.launch_pending or self.connection_deadline is not None:
             return
-        self.connection_deadline = time.monotonic() + 90
+        self.launch_pending = True
+        self.launch_notice = ""
+        game = Path(self.game_path.get())
+        self.game_check.begin_launch()
+
+        def launch():
+            try:
+                launch_game_with_module(game, self.launch_cancelled)
+            except (OSError, ValueError, configparser.Error, subprocess.SubprocessError) as error:
+                self.launch_results.put(f"게임 실행 대기 · {error}")
+            else:
+                self.launch_results.put("")
+
+        Thread(target=launch, daemon=True).start()
         self.tick_status()
+
+    def finish_game_launch(self):
+        try:
+            self.launch_notice = self.launch_results.get_nowait()
+        except Empty:
+            return
+        self.launch_pending = False
+        if self.launch_notice:
+            self.command = None
+        elif not self.connected:
+            self.connection_deadline = time.monotonic() + 180
 
     def stop(self):
         self.command = None
@@ -1592,6 +1824,7 @@ class Controller:
         self.tick_status()
 
     def close(self):
+        self.launch_cancelled.set()
         if self.pending_update is not None:
             staged = self.pending_update
             try:
@@ -1636,11 +1869,15 @@ class Controller:
         self.connected = False
         self.incompatible = False
         heart_state = {}
+        status_written = 0
         try:
             path = BRIDGE / "status.json"
-            connected = time.time() - path.stat().st_mtime < 5
+            stamp = path.stat()
+            connected = time.time() - stamp.st_mtime < 5
             if connected:
                 state = json.loads(path.read_text(encoding="utf-8"))
+                connected = Path(state["GameRoot"]).resolve() == Path(self.game_path.get()).resolve()
+            if connected:
                 status = ("실행 중 · " if state["Running"] else "") + state["Message"]
                 if state.get("MergeMessage"):
                     status += "\n합성 · " + state["MergeMessage"]
@@ -1656,7 +1893,9 @@ class Controller:
                 else:
                     self.connected = True
                     heart_state = state
+                    status_written = stamp.st_mtime_ns
                     self.connection_deadline = None
+                    self.launch_notice = ""
                     if self.command:
                         if self.command.get("AutoMerge") and self.command.get("Merge", {}).get("ExcludeSeasonMaterials"):
                             try:
@@ -1669,21 +1908,38 @@ class Controller:
                             self.status.set("자동화 명령 전달 대기 중 · 잠시 후 다시 시도합니다")
             else:
                 self.status.set("게임 플러그인 연결 대기 중")
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError, TypeError):
             self.status.set("게임 플러그인 연결 대기 중")
         self.update_heart_status(heart_state)
         self.color_tab.update_connection(heart_state)
-        if self.connection_deadline is not None:
+        if self.launch_pending:
+            self.status.set("게임 업데이트 상태와 모듈 캐시를 확인하는 중…")
+            button_text = "게임 준비 중…"
+        elif self.connection_deadline is not None:
             if time.monotonic() < self.connection_deadline:
-                self.status.set("게임 시작 중 · 모듈이 연결되면 자동화를 시작합니다.")
+                self.status.set(game_startup_message(self.game_check.game, self.game_check.launch_started_at))
+                button_text = "게임 시작 중…"
             else:
                 self.command = None
                 self.connection_deadline = None
-                self.status.set("게임 모듈 연결 시간 초과 · 게임을 확인하고 다시 시작하세요.")
-        self.start_button.state(["disabled"] if self.connection_deadline is not None else ["!disabled"])
+                self.launch_notice = "게임 모듈 연결 시간 초과 · Steam에서 기본 실행하거나 로그를 확인해 주세요."
+                button_text = "게임 실행"
+        else:
+            button_text = "게임 열기" if self.connected else "게임 실행"
+        self.game_button.configure(text=button_text)
+        if self.launch_notice:
+            self.status.set(self.launch_notice)
+        self.start_button.state(["disabled"] if self.launch_pending or self.connection_deadline is not None else ["!disabled"])
+        return heart_state, status_written
 
     def tick(self):
-        self.tick_status()
+        self.finish_game_launch()
+        module_status, status_written = self.tick_status()
+        self.game_check_text.set(self.game_check.poll(
+            module_status, status_written,
+            connecting=self.launch_pending or self.connection_deadline is not None,
+            launch_issue=self.launch_notice or self.incompatible,
+        ))
         self.refresh_log()
         self.refresh_log_version()
         self.show_update_result()
@@ -1774,6 +2030,7 @@ if __name__ == "__main__":
         report = Path(sys.argv[2])
         try:
             game_path = find_game()
+            check_game_assets(game_path)
             game = GameData(install=game_path)
             rows, _ = game.rows()
             variants, images = load_season_art(game, game_path)
@@ -1815,11 +2072,8 @@ if __name__ == "__main__":
         if game is None:
             root.destroy()
         else:
-            Controller(root, game)
+            controller = Controller(root, game)
             if os.environ.pop("PCFISHMATE_RESTART_GAME", None) == "1":
-                try:
-                    os.startfile("steam://rungameid/4842670")
-                except OSError as error:
-                    messagebox.showerror("게임 재실행 실패", str(error), parent=root)
+                controller.launch_game()
             root.deiconify()
             root.mainloop()

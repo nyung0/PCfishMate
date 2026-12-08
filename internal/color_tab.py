@@ -15,6 +15,7 @@ from uuid import uuid4
 from PIL import Image, ImageTk
 
 from fish_color_assets import FishColorLibrary, brush_stamp, paint_stroke, recolor, replace_color, sprite_palette
+from pc_fish_data import fish_asset_revision
 from ocean_ui import ACCENT, EDGE, MUTED, OCEAN as BG, PANEL, TEXT as INK, WATER as SURFACE, rounded_image
 
 
@@ -501,6 +502,7 @@ class ColorTab(ttk.Frame):
         self.game = game
         self.settings = bridge / "fish-colors.json"
         self.library = None
+        self.asset_revision = None
         self.loading = False
         self.load_results = Queue()
         self.document = {}
@@ -530,6 +532,7 @@ class ColorTab(ttk.Frame):
         self.connection_text = tk.StringVar(master=self)
         self.preview_text = tk.StringVar(master=self)
         self.connection_notice = "게임을 실행하면 색을 적용할 수 있어요."
+        self.after(1800, self.refresh_periodically)
         self.configure_styles()
         self.columnconfigure(0, weight=1)
         self.rowconfigure(0, weight=1)
@@ -749,31 +752,64 @@ class ColorTab(ttk.Frame):
             self.focus_editor()
             return "break"
 
+    def refresh_periodically(self):
+        if self.winfo_viewable():
+            self.refresh()
+        self.after(1800, self.refresh_periodically)
+
+    def editing_in_progress(self):
+        if self.preview_window is not None or self.pending is not None or self.view.left_down:
+            return True
+        for sprite_id, draft in self.drafts.items():
+            _, region = self.library.image(sprite_id)
+            saved = self.saved.get(sprite_id, {}).get("Pixels") if self.atlas_matches(region) else None
+            if region.encode(draft.current) != (saved or region.encode(draft.original)):
+                return True
+        return False
+
     def refresh(self):
-        if self.library is not None or self.loading:
+        if self.loading:
+            return
+        try:
+            revision = fish_asset_revision(self.game)
+        except OSError:
+            return
+        if revision == self.asset_revision or (self.library is not None and self.editing_in_progress()):
             return
         self.loading = True
-        self.project_status.set("물고기 불러오는 중…")
+        if self.library is None:
+            self.project_status.set("물고기 불러오는 중…")
 
         def load():
             try:
-                self.load_results.put((FishColorLibrary(self.game), None))
+                library = FishColorLibrary(self.game)
+                if revision != fish_asset_revision(self.game):
+                    raise OSError("게임 파일이 갱신 중이에요.")
+                self.load_results.put((revision, library, None))
             except Exception as error:
-                self.load_results.put((None, error))
+                self.load_results.put((None, None, error))
 
         Thread(target=load, daemon=True).start()
         self.after(50, self.finish_loading)
 
     def finish_loading(self):
         try:
-            self.library, error = self.load_results.get_nowait()
+            revision, library, error = self.load_results.get_nowait()
         except Empty:
             self.after(50, self.finish_loading)
             return
         self.loading = False
         if error is not None:
-            self.project_status.set(f"물고기 불러오기 실패 · {error}")
+            if self.library is None:
+                self.project_status.set(f"물고기 불러오기 실패 · {error}")
             return
+        if self.library is not None and self.editing_in_progress():
+            return
+        selected = self.sprite_id
+        self.library, self.asset_revision = library, revision
+        self.drafts.clear()
+        self.draft = self.sprite_id = None
+        self.settings_error = ""
         try:
             self.document = self.read_settings()
             self.saved = self.document.get("Edits", {})
@@ -785,8 +821,12 @@ class ColorTab(ttk.Frame):
             except OSError as error:
                 self.connection_text.set(f"수조 색상을 저장하지 못했어요. {error}")
         self.fill_fish_list()
-        self.fish_list.selection_set(0)
-        self.select_species()
+        if self.filtered:
+            if not self.fish_list.curselection():
+                self.fish_list.selection_set(0)
+            self.select_species(sprite_id=selected)
+        else:
+            self.refresh_view()
         if self.settings_error:
             self.project_status.set(self.settings_error)
 
@@ -1220,6 +1260,8 @@ class ColorTab(ttk.Frame):
         if self.library.frames.get(self.sprite_id) and not self.connection.get("AnimationFrames"):
             return
         try:
+            if fish_asset_revision(self.game) != self.asset_revision:
+                raise ValueError("게임 파일이 변경됐어요. 변경 사항을 되돌린 뒤 새 물고기 목록을 불러와 주세요.")
             original, region = self.library.image(self.sprite_id)
             # Send original pixels explicitly. The installed texture or the module's prior baseline may be tinted.
             latest = self.read_settings()

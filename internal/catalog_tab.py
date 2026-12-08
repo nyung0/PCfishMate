@@ -9,11 +9,10 @@ import tkinter as tk
 from tkinter import ttk
 from uuid import uuid4
 
-import UnityPy
 from PIL import Image, ImageOps
 
 from ocean_ui import CardGrid, RARITIES
-from pc_fish_data import GameData
+from pc_fish_data import GameData, fish_asset_revision, fish_sprite_files, open_game_asset
 
 
 SORT_LABELS = ("가나다순", "가나다 역순", "희귀도 낮은 순", "희귀도 높은 순",
@@ -31,12 +30,12 @@ def catalog_capacity(status_path, install):
     return None
 
 
-def catalog_stock(state):
-    discovered = {variant for variants in state.get("fishCollection", {}).values()
+def catalog_stock(state, game):
+    discovered = {game.canonical_variant(variant) for variants in state.get("fishCollection", {}).values()
                   for variant in variants}
     totals = defaultdict(lambda: [0, 0, 0])
     for fish in state["fishList"]:
-        variant = fish["Fish"]
+        variant = game.canonical_variant(fish["Fish"])
         count = totals[variant]
         count[0] += 1
         count[1] += max(0, fish.get("BreedCount", 0))
@@ -44,27 +43,30 @@ def catalog_stock(state):
     return discovered | totals.keys(), dict(totals)
 
 
-def catalog_art(install, variants):
-    assets = UnityPy.load(str(install / "PCFish_Data/sharedassets0.assets"))
+def catalog_art(install, variants, size=(65, 42)):
+    wanted = set(variants)
     pictures = {}
-    for obj in assets.objects:
-        if obj.type.name != "Sprite":
-            continue
-        variant = obj.peek_name()
-        if variant not in variants:
-            continue
-        fish = obj.read().image.convert("RGBA")
-        bounds = fish.getbbox()
-        if not bounds:
-            continue
-        fish = fish.crop(bounds)
-        fish.thumbnail((65, 42), Image.Resampling.NEAREST)
-        gray = ImageOps.grayscale(fish).convert("RGBA")
-        gray.putalpha(fish.getchannel("A"))
-        for discovered, sprite in ((True, fish), (False, gray)):
-            with BytesIO() as output:
-                sprite.save(output, format="PNG")
-                pictures[variant, discovered] = output.getvalue()
+    for path in fish_sprite_files(install):
+        if not wanted:
+            break
+        with open_game_asset(path) as assets:
+            for obj in assets.objects:
+                if obj.type.name != "Sprite" or (variant := obj.peek_name()) not in wanted:
+                    continue
+                fish = obj.read().image.convert("RGBA")
+                if not (bounds := fish.getbbox()):
+                    continue
+                fish = fish.crop(bounds)
+                fish.thumbnail(size, Image.Resampling.NEAREST)
+                gray = ImageOps.grayscale(fish).convert("RGBA")
+                gray.putalpha(fish.getchannel("A"))
+                for discovered, sprite in ((True, fish), (False, gray)):
+                    with BytesIO() as output:
+                        sprite.save(output, format="PNG")
+                        pictures[variant, discovered] = output.getvalue()
+                wanted.remove(variant)
+                if not wanted:
+                    break
     return pictures
 
 
@@ -93,7 +95,7 @@ class CatalogTab(ttk.Frame):
         super().__init__(parent, padding=16)
         self.game_path = game_path
         self.result = Queue()
-        self.install = self.game = self.stock = self.view = None
+        self.install = self.game = self.stock = self.view = self.asset_revision = None
         self.images = {}
         self.loading = False
         self.rarity = None
@@ -177,12 +179,19 @@ class CatalogTab(ttk.Frame):
             return
         self.toggle_variants(self.visible_variants[index])
 
-    def toggle_variants(self, variants):
+    def favorites_for(self, game):
+        return {game.canonical_variant(variant) for variant in self.favorites}
+
+    def toggle_variants(self, variants, game=None):
         variants = set(variants)
         if not variants:
             return
-        marked = not self.favorites.intersection(variants)
-        updated = self.favorites | variants if marked else self.favorites - variants
+        game = game or self.game
+        favorites = self.favorites_for(game)
+        marked = not favorites.intersection(variants)
+        updated = favorites | variants if marked else favorites - variants
+        self.favorites_pending = {game.canonical_variant(key): marked
+                                  for key, marked in self.favorites_pending.items()}
         self.favorites_pending.update(dict.fromkeys(variants, marked))
         try:
             try:
@@ -192,7 +201,8 @@ class CatalogTab(ttk.Frame):
                     stored = read_favorites(self.favorites_backup)
                 except (FileNotFoundError, ValueError):
                     stored = set()
-            persisted = stored | {key for key, marked in self.favorites_pending.items() if marked}
+            persisted = {game.canonical_variant(key) for key in stored}
+            persisted.update(key for key, marked in self.favorites_pending.items() if marked)
             persisted.difference_update(key for key, marked in self.favorites_pending.items() if not marked)
             write_favorites(self.favorites_path, persisted)
         except OSError as error:
@@ -236,33 +246,32 @@ class CatalogTab(ttk.Frame):
         install = Path(self.game_path.get())
         game = self.game if install == self.install else None
         self.loading = True
-        Thread(target=self.read, args=(install, game), daemon=True).start()
+        Thread(target=self.read, args=(install, game, self.asset_revision), daemon=True).start()
         self.after(100, self.poll)
 
-    def read(self, install, game):
+    def read(self, install, game, previous_revision):
         try:
+            revision = fish_asset_revision(install)
             art = None
-            if game is None:
+            if game is None or revision != previous_revision:
                 game = GameData(install=install)
-                try:
-                    art = catalog_art(install, game.variants)
-                except Exception:
-                    logging.exception("Could not read catalog artwork")
-                    art = {}
+                art = catalog_art(install, game.variants)
+                if revision != fish_asset_revision(install):
+                    raise OSError("게임 파일이 갱신 중이에요.")
             try:
                 state = game.state()
-                discovered, totals = catalog_stock(state)
+                discovered, totals = catalog_stock(state, game)
                 capacity = catalog_capacity(self.favorites_path.with_name("status.json"), install)
                 stock = discovered, totals, len(state["fishList"]), capacity
             except (OSError, ValueError, KeyError, TypeError):
                 stock = None
-            self.result.put((install, game, art, stock, None))
+            self.result.put((install, revision, game, art, stock, None))
         except Exception as error:
-            self.result.put((install, None, None, None, str(error)))
+            self.result.put((install, None, None, None, None, str(error)))
 
     def poll(self):
         try:
-            install, game, art, stock, error = self.result.get_nowait()
+            install, revision, game, art, stock, error = self.result.get_nowait()
         except Empty:
             self.after(100, self.poll)
             return
@@ -271,11 +280,12 @@ class CatalogTab(ttk.Frame):
             self.refresh()
             return
         if error is not None:
-            self.summary.set(f"도감 데이터를 읽을 수 없습니다 · {error}")
-            self.stock = self.view = None
-            self.grid_view.set_cards([])
+            if install != self.install or self.game is None:
+                self.stock = self.view = None
+                self.grid_view.set_cards([])
+                self.summary.set(f"도감 데이터를 읽을 수 없습니다 · {error}")
             return
-        self.install, self.game = install, game
+        self.install, self.game, self.asset_revision = install, game, revision
         if art is not None:
             self.images = {key: tk.PhotoImage(master=self, data=png) for key, png in art.items()}
             self.view = None
@@ -295,8 +305,9 @@ class CatalogTab(ttk.Frame):
         combine_species = self.combine_species.get()
         combine_colors = self.combine_colors.get()
         favorites_only = self.favorites_only.get()
+        favorites = self.favorites_for(self.game)
         options = self.rarity, tuple(self.sort_order), favorites_only, combine_colors, combine_species, query
-        view = options, self.stock, self.favorites, self.stock_available
+        view = options, self.stock, favorites, self.stock_available
         if view == self.view:
             return
         reset = self.view is None or options != self.view[0]
@@ -329,7 +340,7 @@ class CatalogTab(ttk.Frame):
         for entry in entries:
             name, rarity, _, stars, _ = entry
             variants = groups[entry]
-            favorite = any(variant in self.favorites for variant in variants)
+            favorite = any(variant in favorites for variant in variants)
             if favorites_only and not favorite:
                 continue
             found = any(variant in discovered for variant in variants)

@@ -1,10 +1,16 @@
 """Read the local PC FISH catalog and save without changing either file."""
+from contextlib import ExitStack, contextmanager
 import ctypes as c
+import csv
 import hashlib
+from io import StringIO
 import json
 import re
 import struct
 from pathlib import Path
+
+import UnityPy
+from fsspec.implementations.local import LocalFileSystem
 
 INSTALL = Path(r"C:\Program Files (x86)\Steam\steamapps\common\PC FISH")
 SAVE = Path.home() / "AppData/LocalLow/NANOO COMPANY Inc_/PCFish/SaveFile.es3"
@@ -59,6 +65,75 @@ def asset_string(data, offset):
     return data[offset + 4:offset + 4 + size].decode("utf-8"), offset + 4 + ((size + 3) & ~3)
 
 
+def fish_sprite_files(install):
+    folder = install / "PCFish_Data"
+    return [*sorted(folder.glob("sharedassets*.assets")), folder / "resources.assets"]
+
+
+def fish_asset_revision(install):
+    folder = install / "PCFish_Data"
+    paths = [*fish_sprite_files(install), *sorted(folder.glob("*.assets.resS")), *sorted(folder.glob("*.resource"))]
+    revision = []
+    for path in paths:
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            continue
+        revision.append((path.name, info.st_size, info.st_mtime_ns))
+    return tuple(revision)
+
+
+class AssetFileSystem(LocalFileSystem):
+    cachable = False
+
+    def __init__(self, opened):
+        super().__init__()
+        self.opened = opened
+
+    def open(self, *args, **kwargs):
+        return self.opened.enter_context(super().open(*args, **kwargs))
+
+
+@contextmanager
+def open_game_asset(path):
+    # Close both the asset and any texture files UnityPy opens while decoding sprites.
+    with ExitStack() as opened:
+        yield UnityPy.load(str(path), fs=AssetFileSystem(opened))
+
+
+def available_fish_tables(assets):
+    tables = {"fish_list": [], "fish_season_recipe": []}
+    for obj in UnityPy.load(assets).objects:
+        if obj.type.name != "TextAsset":
+            continue
+        match = re.fullmatch(r"(fish_list|fish_season_recipe)_v(\d+(?:\.\d+)*)", obj.peek_name() or "")
+        if match:
+            tables[match[1]].append((tuple(map(int, match[2].split("."))), obj))
+    return {name: [obj for _, obj in sorted(found, key=lambda item: item[0], reverse=True)]
+            for name, found in tables.items()}
+
+
+def csv_asset(obj):
+    return csv.DictReader(StringIO(obj.read().m_Script.lstrip("\ufeff")))
+
+
+def season_recipe_rows(tables):
+    # Historical recipe assets belong to earlier seasons. If two assets overlap,
+    # keep the whole definition from the latest table for that season.
+    seen = set()
+    for table in tables:
+        recipes = {}
+        for row in csv_asset(table):
+            season = int(row["season"])
+            recipes.setdefault(season, []).append((season, row["seasonFishType"], int(row["seasonFishGrade"]),
+                                                   row["recipeFishType"], int(row["recipeFishGrade"]),
+                                                   int(row["recipeAmount"])))
+        for season, rows in recipes.items():
+            if season not in seen:
+                yield from rows
+        seen.update(recipes)
+
+
 class GameData:
     def __init__(self, install=INSTALL, save=SAVE):
         self.save = save
@@ -77,12 +152,26 @@ class GameData:
                     self.names[match[1].decode().upper()] = korean
             except (UnicodeError, ValueError, struct.error):
                 continue
-        self.variants = {}
-        for match in re.finditer(rb"(FS\d{5}_\d{2}_\d{2}_\d{2}),(FS\d{5}),(\d),(\d),\d", assets):
-            variant, species = (part.decode() for part in match.groups()[:2])
-            self.variants[variant] = (species, int(match[3]), int(match[4]))
-        if not self.variants:
+        tables = available_fish_tables(assets)
+        fish_tables = tables["fish_list"]
+        if not fish_tables:
             raise ValueError("설치본에서 도감 데이터를 찾지 못했습니다.")
+        current_rows = list(csv_asset(fish_tables[0]))
+        self.variants = {row["fish"]: (row["type"], int(row["level"]), int(row["grade"]))
+                         for row in current_rows}
+        if not self.variants:
+            raise ValueError("최신 도감 목록에 물고기가 없습니다.")
+        by_index = {row["index"]: row for row in current_rows if row.get("index")}
+        self.variant_aliases = {}
+        if by_index:
+            for table in fish_tables[1:]:
+                for row in csv_asset(table):
+                    current = by_index.get(row.get("index"))
+                    old = row.get("fish")
+                    if (current and old and old not in self.variants and row["type"] == current["type"]
+                            and row["grade"] == current["grade"]
+                            and old.rsplit("_", 1)[-1] == current["fish"].rsplit("_", 1)[-1]):
+                        self.variant_aliases.setdefault(old, current["fish"])
         upgrade_tables = re.findall(
             rb"tank_level_v(\d+)\.(\d+)\x00.{4}level,requireExp,exp,[^\r\n]+\r?\n"
             rb"((?:[0-9][^\x00\r\n]+\r?\n?)+)", assets, re.DOTALL)
@@ -96,15 +185,15 @@ class GameData:
             if int(cost) > 0 and int(level) < 10
         }
         self.recipes = {}
-        for table in re.findall(rb"recipeFishGrade,recipeAmount\r?\n((?:[0-9][^\x00\r\n]+\r?\n?)+)", assets):
-            for season, target, stars, material, grade, qty in re.findall(
-                    rb"(?m)^(\d+),(FS\d{5}),(\d+),(FS\d{5}),(\d+),(\d+)", table):
-                name = self.names.get(target.decode(), target.decode())
-                item = material.decode()
-                self.recipes.setdefault((int(season), name, int(stars)), {})[
-                    (self.names.get(item, item), int(grade))] = int(qty)
+        self.recipe_rows = tuple(season_recipe_rows(tables["fish_season_recipe"]))
+        for season, target, stars, material, grade, qty in self.recipe_rows:
+            name = self.names.get(target, target)
+            self.recipes.setdefault((season, name, stars), {})[(self.names.get(material, material), grade)] = qty
         self._stamp = None
         self._state = None
+
+    def canonical_variant(self, variant):
+        return self.variant_aliases.get(variant, variant)
 
     def state(self):
         stamp = self.save.stat().st_mtime_ns
@@ -133,7 +222,7 @@ class GameData:
         remaining = {}
         for fish in state["fishList"]:
             species, rarity, stars = self.variants.get(
-                fish["Fish"], (fish["Type"], fish["Level"], fish["Grade"]))
+                self.canonical_variant(fish["Fish"]), (fish["Type"], fish["Level"], fish["Grade"]))
             row = self.names.get(species, species), rarity, stars
             rows[row] = rows.get(row, 0) + 1
             left = max(0, fish.get("BreedCount", 0))

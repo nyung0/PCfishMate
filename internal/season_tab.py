@@ -9,20 +9,20 @@ from datetime import datetime, timedelta, timezone
 import tkinter as tk
 from tkinter import ttk, font as tkfont
 
-import UnityPy
 from PIL import Image, ImageOps, ImageTk
 
+from catalog_tab import catalog_art
 from ocean_ui import CardGrid, OCEAN, PANEL, WATER, TEXT, ACCENT, MUTED, RARITIES
-from pc_fish_data import GameData
+from pc_fish_data import GameData, fish_asset_revision, open_game_asset
 
 
 def load_grade_icon(install):
-    assets = UnityPy.load(str(install / "PCFish_Data/sharedassets0.assets"))
-    for obj in assets.objects:
-        if obj.type.name == "Sprite" and obj.peek_name() == "Icon_Grade":
-            with BytesIO() as buffer:
-                obj.read().image.save(buffer, format="PNG")
-                return buffer.getvalue()
+    with open_game_asset(install / "PCFish_Data/sharedassets0.assets") as assets:
+        for obj in assets.objects:
+            if obj.type.name == "Sprite" and obj.peek_name() == "Icon_Grade":
+                with BytesIO() as buffer:
+                    obj.read().image.save(buffer, format="PNG")
+                    return buffer.getvalue()
     return None
 
 
@@ -32,41 +32,41 @@ def load_automation_icons(install):
         "Icon_BreedHeart": 16, "Icon_LvUp": 16, "Icon_Merge": 16, "Icon_Config": 24, "Frame_AquaWindow": 64,
     }
     icons = {}
-    assets = UnityPy.load(str(install / "PCFish_Data/sharedassets0.assets"))
-    for obj in assets.objects:
-        if obj.type.name != "Sprite":
-            continue
-        name = obj.peek_name()
-        if name not in sizes:
-            continue
-        icon = obj.read().image.convert("RGBA")
-        size = sizes[name]
-        if (size == 16 or name == "Icon_Config") and (bounds := icon.getbbox()):
-            icon = icon.crop(bounds)
-        if name == "Icon_Config":
-            icon = ImageOps.contain(icon, (size, size), Image.Resampling.NEAREST)
-        else:
-            icon.thumbnail((size, size), Image.Resampling.NEAREST)
-        with BytesIO() as buffer:
-            icon.save(buffer, format="PNG")
-            icons[name] = buffer.getvalue()
-        if len(icons) == len(sizes):
-            break
+    with open_game_asset(install / "PCFish_Data/sharedassets0.assets") as assets:
+        for obj in assets.objects:
+            if obj.type.name != "Sprite":
+                continue
+            name = obj.peek_name()
+            if name not in sizes:
+                continue
+            icon = obj.read().image.convert("RGBA")
+            size = sizes[name]
+            if (size == 16 or name == "Icon_Config") and (bounds := icon.getbbox()):
+                icon = icon.crop(bounds)
+            if name == "Icon_Config":
+                icon = ImageOps.contain(icon, (size, size), Image.Resampling.NEAREST)
+            else:
+                icon.thumbnail((size, size), Image.Resampling.NEAREST)
+            with BytesIO() as buffer:
+                icon.save(buffer, format="PNG")
+                icons[name] = buffer.getvalue()
+            if len(icons) == len(sizes):
+                break
     return icons
 
 
 def load_install_fish(install):
-    assets = UnityPy.load(str(install / "PCFish_Data/sharedassets0.assets"))
-    for obj in assets.objects:
-        if obj.type.name == "Sprite" and obj.peek_name() == "FS00025_04_01_01":
-            # The original Coral Clownfish sprite faces left.
-            fish = obj.read().image.convert("RGBA")
-            bounds = fish.getbbox()
-            if bounds:
-                fish = ImageOps.mirror(fish.crop(bounds))
-                fish.thumbnail((32, 24), Image.Resampling.NEAREST)
-                return fish
-            break
+    with open_game_asset(install / "PCFish_Data/sharedassets0.assets") as assets:
+        for obj in assets.objects:
+            if obj.type.name == "Sprite" and obj.peek_name() == "FS00025_04_01_01":
+                # The original Coral Clownfish sprite faces left.
+                fish = obj.read().image.convert("RGBA")
+                bounds = fish.getbbox()
+                if bounds:
+                    fish = ImageOps.mirror(fish.crop(bounds))
+                    fish.thumbnail((32, 24), Image.Resampling.NEAREST)
+                    return fish
+                break
     return None
 
 
@@ -80,31 +80,14 @@ def load_season_art(game, install):
             variants[key] = rarity, variant
 
     wanted = {variant for _, variant in variants.values()}
-    images = {}
-    assets = UnityPy.load(str(install / "PCFish_Data/sharedassets0.assets"))
-    for obj in assets.objects:
-        if obj.type.name != "Sprite":
-            continue
-        name = obj.peek_name()
-        if name not in wanted:
-            continue
-        fish = obj.read().image.convert("RGBA")
-        fish = fish.crop(fish.getbbox())
-        fish.thumbnail((62, 42), Image.Resampling.NEAREST)
-        gray = ImageOps.grayscale(fish).convert("RGBA")
-        gray.putalpha(fish.getchannel("A"))
-        for owned, sprite in ((True, fish), (False, gray)):
-            with BytesIO() as buffer:
-                sprite.save(buffer, format="PNG")
-                images[name, owned] = buffer.getvalue()
-    return variants, images
+    return variants, catalog_art(install, wanted, size=(62, 42))
 
 
 def season_material_stock(game, state):
     stock = Counter()
     exhausted = Counter()
     for fish in state["fishList"]:
-        variant = game.variants.get(fish["Fish"])
+        variant = game.variants.get(game.canonical_variant(fish["Fish"]))
         if variant is None:
             species, stars = fish["Type"], fish["Grade"]
         else:
@@ -131,6 +114,7 @@ class SeasonTab(ttk.Frame):
         self.loading = False
         self.install = None
         self.game = None
+        self.asset_revision = None
         self.recipes = []
         self.stock = None
         self.exhausted_stock = Counter()
@@ -184,47 +168,42 @@ class SeasonTab(ttk.Frame):
         self.draw()
         install = Path(self.game_path.get())
         game = self.game if install == self.install else None
-        if game is not None:
-            try:
-                stamp = (install / "PCFish_Data/resources.assets").stat().st_mtime_ns
-                if stamp != getattr(game, "_season_resource_stamp", None):
-                    game = None
-            except OSError:
-                game = None
         if game is None:
             self.summary.set("설치된 게임에서 시즌 레시피와 이미지를 읽는 중…")
         self.loading = True
-        Thread(target=self.read, args=(install, game), daemon=True).start()
+        Thread(target=self.read, args=(install, game, self.asset_revision), daemon=True).start()
 
-    def read(self, install, game):
+    def read(self, install, game, previous_revision):
         try:
-            new_game = game is None
+            revision = fish_asset_revision(install)
+            new_game = game is None or revision != previous_revision
             if new_game:
-                stamp = (install / "PCFish_Data/resources.assets").stat().st_mtime_ns
                 game = GameData(install=install)
-                game._season_resource_stamp = stamp
             state = game.state()
             art = load_season_art(game, install) if new_game else None
             stock, exhausted = season_material_stock(game, state)
             grade_icon = load_grade_icon(install) if new_game else None
-            self.result.put((install, game, art, (stock, exhausted), grade_icon, None))
+            if new_game and revision != fish_asset_revision(install):
+                raise OSError("게임 파일이 갱신 중이에요.")
+            self.result.put((install, revision, game, art, (stock, exhausted), grade_icon, None))
         except Exception as error:
-            self.result.put((install, None, None, None, None, str(error)))
+            self.result.put((install, None, None, None, None, None, str(error)))
 
     def poll(self):
         try:
-            install, game, art, stock, grade_icon, error = self.result.get_nowait()
+            install, revision, game, art, stock, grade_icon, error = self.result.get_nowait()
         except Empty:
             self.after(200, self.poll)
             return
         self.loading = False
         if install == Path(self.game_path.get()):
             if error is not None:
-                self.stock = self.view = None
-                self.grid_view.set_cards([])
-                self.summary.set(f"게임 데이터를 읽을 수 없습니다 · {error}")
+                if install != self.install or self.game is None:
+                    self.stock = self.view = None
+                    self.grid_view.set_cards([])
+                    self.summary.set(f"게임 데이터를 읽을 수 없습니다 · {error}")
             else:
-                self.install, self.game = install, game
+                self.install, self.game, self.asset_revision = install, game, revision
                 self.stock, self.exhausted_stock = stock
                 if grade_icon is not None:
                     with Image.open(BytesIO(grade_icon)) as source:
@@ -242,14 +221,15 @@ class SeasonTab(ttk.Frame):
                     for variant, (species, _, stars) in game.variants.items():
                         self.material_variants[game.names.get(species, species), stars].append(variant)
                     self.images = {key: tk.PhotoImage(master=self, data=data) for key, data in images.items()}
-                    self.recipes = []
                     self.view = None
                 self.draw()
+                if art is not None:
+                    self.build_fish_selectors()
         self.after(200, self.poll)
 
     def toggle_favorite(self, index):
         if 0 <= index < len(self.visible_materials):
-            self.catalog.toggle_variants(self.visible_materials[index])
+            self.catalog.toggle_variants(self.visible_materials[index], self.game)
             self.draw()
 
     def update_season(self):
@@ -429,7 +409,8 @@ class SeasonTab(ttk.Frame):
         zero_only = self.zero_breeds_only.get()
         stock = self.exhausted_stock if zero_only else self.stock
         counts = tuple(min(need, stock[key]) for key, need in recipe.items())
-        marks = tuple(any(variant in self.catalog.favorites for variant in self.material_variants.get(key, ()))
+        favorites_for_game = self.catalog.favorites_for(self.game)
+        marks = tuple(any(variant in favorites_for_game for variant in self.material_variants.get(key, ()))
                       for key in recipe)
         notice = self.catalog.favorites_status.get()
         view = (self.selected_recipe, counts, marks, notice, zero_only)
