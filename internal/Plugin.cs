@@ -8,7 +8,7 @@ using BepInEx.Configuration;
 using BepInEx.Unity.IL2CPP;
 using HarmonyLib;
 
-[BepInPlugin("pcfish.helper.internal", "PC Fish Internal Breeding", "0.3.4")]
+[BepInPlugin("pcfish.helper.internal", "PC Fish Internal Breeding", "0.3.5")]
 public sealed class Plugin : BasePlugin
 {
     private const BindingFlags Members = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
@@ -794,8 +794,9 @@ public sealed class Plugin : BasePlugin
             : grades.Value.Split(',').Select(value => int.TryParse(value, out int rank) ? rank : -1).ToHashSet();
         var now = DateTimeOffset.UtcNow;
         var priorities = bridgeEnabled ? command?.BreedPriorities : null;
-        if (priorities is not { Length: 3 } || priorities.Any(value => value < 0 || value > 6)
-            || priorities.Select(value => value / 2).Distinct().Count() != 3)
+        if (priorities is null || (priorities.Length != 3 && priorities.Length != 4)
+            || priorities.Any(value => value < 0 || value > 6)
+            || priorities.Select(value => value / 2).Distinct().Count() != priorities.Length)
             priorities = bridgeEnabled && command?.StarsFirst == true ? new[] { 2, 0 } : new[] { 0, 2 };
         var season = priorities.Contains(6) ? ReadSeasonStatus() : null;
         var materials = season is not null && season.Id == command?.BreedMaterialSeason

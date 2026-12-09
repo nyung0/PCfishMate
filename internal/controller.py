@@ -1185,7 +1185,12 @@ class Controller:
         priority = self.option_section(breed_options, "교배 우선순위")
         labels = ("희귀도 높은 순", "희귀도 낮은 순", "별 등급 높은 순", "별 등급 낮은 순",
                   "남은 교배 적은 순", "남은 교배 많은 순", "시즌합성 재료 우선")
-        self.breed_priorities = preferences.get("breed.priorities", [0, 2, 4], valid_breed_priorities).copy()
+        self.breed_priorities = preferences.get("breed.priorities", [0, 2, 4, 6], valid_breed_priorities).copy()
+        if len(self.breed_priorities) == 3:
+            used = {choice // 2 for choice in self.breed_priorities}
+            self.breed_priorities.append(next(choice for choice in (0, 2, 4, 6) if choice // 2 not in used))
+            preferences.set("breed.priorities", self.breed_priorities.copy())
+        priority.pack_configure(fill="x")
         priority_boxes = []
 
         def select_priority(position):
@@ -1201,11 +1206,15 @@ class Controller:
             self.update_modes()
 
         for position, choice in enumerate(self.breed_priorities):
-            ttk.Label(priority, text=f"{position + 1}순위").pack(side="left", padx=(0, 4))
-            box = ttk.Combobox(priority, state="readonly", width=15, values=labels)
+            priority.columnconfigure(position, weight=1, uniform="breed-priorities")
+            group = ttk.Frame(priority)
+            group.grid(row=0, column=position, sticky="ew", padx=(0, 8) if position < 3 else 0)
+            group.columnconfigure(1, weight=1)
+            ttk.Label(group, text=f"{position + 1}순위").grid(row=0, column=0, padx=(0, 4))
+            box = ttk.Combobox(group, state="readonly", width=13, values=labels)
             box.current(choice)
             box.bind("<<ComboboxSelected>>", lambda _, index=position: select_priority(index))
-            box.pack(side="left", padx=(0, 8))
+            box.grid(row=0, column=1, sticky="ew")
             priority_boxes.append(box)
         divider(major=True)
         controls = ttk.Frame(panel)
