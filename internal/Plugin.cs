@@ -8,7 +8,7 @@ using BepInEx.Configuration;
 using BepInEx.Unity.IL2CPP;
 using HarmonyLib;
 
-[BepInPlugin("pcfish.helper.internal", "PC Fish Internal Breeding", "0.3.3")]
+[BepInPlugin("pcfish.helper.internal", "PC Fish Internal Breeding", "0.3.4")]
 public sealed class Plugin : BasePlugin
 {
     private const BindingFlags Members = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
@@ -186,7 +186,8 @@ public sealed class Plugin : BasePlugin
 
     private sealed record Command(string RunId, bool Enabled, int Interval, int[]? Rarities,
         bool? Breed, bool TankUpgrade, bool StarsFirst, bool SameBreedRarity, bool AutoMerge, MergeOptions? Merge,
-        int[]? BreedStars, bool SameBreedStars, int[]? BreedPriorities);
+        int[]? BreedStars, bool SameBreedStars, int[]? BreedPriorities,
+        int? BreedMaterialSeason, string[]? BreedSeasonMaterials);
     private sealed record MergeOptions(bool SameRarity, bool ZeroBreeds, bool ExcludePlaced,
         bool ExcludeSeason, bool ExcludeSeasonMaterials, int[]? Rarities, string[]? SeasonIds,
         string[]? SeasonMaterials, bool? SameStars, int[]? Stars);
@@ -792,7 +793,16 @@ public sealed class Plugin : BasePlugin
             ? (command.Rarities ?? Array.Empty<int>()).ToHashSet()
             : grades.Value.Split(',').Select(value => int.TryParse(value, out int rank) ? rank : -1).ToHashSet();
         var now = DateTimeOffset.UtcNow;
-        var candidates = new List<(string Id, int Rarity, int Stars, int Remaining)>();
+        var priorities = bridgeEnabled ? command?.BreedPriorities : null;
+        if (priorities is not { Length: 3 } || priorities.Any(value => value < 0 || value > 6)
+            || priorities.Select(value => value / 2).Distinct().Count() != 3)
+            priorities = bridgeEnabled && command?.StarsFirst == true ? new[] { 2, 0 } : new[] { 0, 2 };
+        var season = priorities.Contains(6) ? ReadSeasonStatus() : null;
+        var materials = season is not null && season.Id == command?.BreedMaterialSeason
+            && season.Start <= now.ToUnixTimeSeconds() && now.ToUnixTimeSeconds() < season.Finish
+            ? (command?.BreedSeasonMaterials ?? Array.Empty<string>()).ToHashSet()
+            : new HashSet<string>();
+        var candidates = new List<(string Id, int Rarity, int Stars, int Remaining, bool Material)>();
         for (int i = 0; i < count; i++)
         {
             var item = Item(fish, i);
@@ -810,24 +820,24 @@ public sealed class Plugin : BasePlugin
                 (!DateTimeOffset.TryParse(date, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var ready)
                  || ready > now))
                 continue;
-            candidates.Add((id, rarity, stars, remaining));
+            bool material = materials.Count > 0 && Read(item, "Type") is string species
+                && materials.Contains($"{species}:{stars}");
+            candidates.Add((id, rarity, stars, remaining, material));
         }
-        var priorities = bridgeEnabled ? command?.BreedPriorities : null;
-        if (priorities is not { Length: 3 } || priorities.Any(value => value < 0 || value > 5)
-            || priorities.Select(value => value / 2).Distinct().Count() != 3)
-            priorities = bridgeEnabled && command?.StarsFirst == true ? new[] { 2, 0 } : new[] { 0, 2 };
 
-        IOrderedEnumerable<(string Id, int Rarity, int Stars, int Remaining)>? ordered = null;
+        IOrderedEnumerable<(string Id, int Rarity, int Stars, int Remaining, bool Material)>? ordered = null;
         foreach (int priority in priorities)
         {
-            int Key((string Id, int Rarity, int Stars, int Remaining) item) => priority switch
+            int Key((string Id, int Rarity, int Stars, int Remaining, bool Material) item) => priority switch
             {
                 0 => -item.Rarity,
                 1 => item.Rarity,
                 2 => -item.Stars,
                 3 => item.Stars,
                 4 => item.Remaining,
-                _ => -item.Remaining,
+                5 => -item.Remaining,
+                6 => item.Material ? 0 : 1,
+                _ => 0,
             };
             ordered = ordered is null ? candidates.OrderBy(Key) : ordered.ThenBy(Key);
         }
@@ -875,7 +885,9 @@ public sealed class Plugin : BasePlugin
         }
     }
 
-    private object? ReadSeasonStatus()
+    private sealed record SeasonStatus(int Id, long Start, long Finish);
+
+    private SeasonStatus? ReadSeasonStatus()
     {
         try
         {
@@ -895,7 +907,7 @@ public sealed class Plugin : BasePlugin
             var start = Timestamp(Value("seasonStartTime"));
             var finish = Timestamp(Value("seasonFinishTime"));
             return id > 0 && start is not null && finish > start
-                ? new { Id = id, Start = start.Value, Finish = finish.Value } : null;
+                ? new SeasonStatus(id, start.Value, finish.Value) : null;
         }
         catch (Exception)
         {

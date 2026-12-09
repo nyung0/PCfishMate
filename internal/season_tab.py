@@ -100,7 +100,7 @@ def season_material_stock(game, state):
 
 
 class SeasonTab(ttk.Frame):
-    def __init__(self, parent, game_path, catalog, *, ready_enabled=False, save_ready=None, notify_ready=None):
+    def __init__(self, parent, game_path, catalog, preferences, *, ready_enabled=False, save_ready=None, notify_ready=None):
         super().__init__(parent, padding=16)
         self.game_path = game_path
         self.catalog = catalog
@@ -147,7 +147,7 @@ class SeasonTab(ttk.Frame):
         tk.Frame(self, bg=WATER, height=2).pack(fill="x", pady=(0, 4))
         notification_options = ttk.Frame(self)
         notification_options.pack(fill="x", pady=(1, 3))
-        self.zero_breeds_only = tk.BooleanVar(value=False)
+        self.zero_breeds_only = preferences.checkbox("season.zero_breeds_only", False)
         ttk.Checkbutton(notification_options, text="남은 교배 0회 재료만", variable=self.zero_breeds_only,
                         style="Ocean.TCheckbutton", command=self.draw).pack(side="left", padx=(0, 16))
         ttk.Checkbutton(notification_options, text="합성 가능 알림", variable=self.ready_notifications,

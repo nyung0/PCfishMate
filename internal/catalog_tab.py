@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from PIL import Image, ImageOps
 
+from app_preferences import valid_sort_order
 from ocean_ui import CardGrid, RARITIES
 from pc_fish_data import GameData, fish_asset_revision, fish_sprite_files, open_game_asset
 
@@ -91,15 +92,18 @@ def write_favorites(path, favorites):
 
 
 class CatalogTab(ttk.Frame):
-    def __init__(self, parent, game_path, favorites_path):
+    def __init__(self, parent, game_path, favorites_path, preferences):
         super().__init__(parent, padding=16)
         self.game_path = game_path
         self.result = Queue()
         self.install = self.game = self.stock = self.view = self.asset_revision = None
         self.images = {}
         self.loading = False
-        self.rarity = None
-        self.favorites_only = tk.BooleanVar(value=False)
+        self.preferences = preferences
+        self.rarity = preferences.get("catalog.rarity", None, lambda rarity: (
+            rarity is None or (type(rarity) is int and 1 <= rarity < len(RARITIES))
+        ))
+        self.favorites_only = preferences.checkbox("catalog.favorites_only", False)
         self.favorites_path = favorites_path
         self.favorites_backup = favorites_path.with_suffix(".json.bak")
         self.favorites_status = tk.StringVar(value="")
@@ -122,15 +126,15 @@ class CatalogTab(ttk.Frame):
         for column, (rarity, label) in enumerate([(None, "전체"), *enumerate(RARITIES[1:], 1)]):
             filters.columnconfigure(column, weight=1, uniform="rarity")
             button = ttk.Button(filters, text=label, width=5,
+                                style="Primary.TButton" if rarity == self.rarity else "TButton",
                                 command=lambda selected=rarity: self.select_rarity(selected))
             button.grid(row=0, column=column, sticky="ew", padx=2)
             self.filters[rarity] = button
-        self.select_rarity(None)
 
         controls = ttk.Frame(self)
         controls.pack(fill="x", pady=(8, 4))
         ttk.Label(controls, text="정렬", style="Section.TLabel").pack(side="left", padx=(0, 8))
-        self.sort_order = [0, 2, 4]
+        self.sort_order = preferences.get("catalog.sort_order", [0, 2, 4], valid_sort_order).copy()
         self.sort_boxes = []
         for position, choice in enumerate(self.sort_order):
             ttk.Label(controls, text=f"{position + 1}순위").pack(side="left", padx=(0, 4))
@@ -143,13 +147,13 @@ class CatalogTab(ttk.Frame):
         filters_row.pack(fill="x", pady=(0, 4))
         ttk.Checkbutton(filters_row, text="즐겨찾기만", style="Ocean.TCheckbutton",
                         variable=self.favorites_only, command=self.draw).pack(side="left", padx=(0, 12))
-        self.combine_colors = tk.BooleanVar(value=False)
+        self.combine_colors = preferences.checkbox("catalog.combine_colors", False)
         self.color_filter = ttk.Checkbutton(
             filters_row, text="색상 합쳐 보기", style="Ocean.TCheckbutton",
             variable=self.combine_colors, command=self.draw,
         )
         self.color_filter.pack(side="left", padx=(0, 12))
-        self.combine_species = tk.BooleanVar(value=False)
+        self.combine_species = preferences.checkbox("catalog.combine_species", False)
         ttk.Checkbutton(filters_row, text="종 합쳐보기", style="Ocean.TCheckbutton",
                         variable=self.combine_species, command=self.select_species_view).pack(side="left")
         search = ttk.Frame(self)
@@ -166,6 +170,7 @@ class CatalogTab(ttk.Frame):
         self.grid_view.pack(fill="both", expand=True)
         self.favorites_status.trace_add("write", self.show_favorites_status)
         self.show_favorites_status()
+        self.select_species_view()
         self.after(1800, self.refresh_periodically)
 
     def show_favorites_status(self, *_):
@@ -220,9 +225,12 @@ class CatalogTab(ttk.Frame):
         self.draw()
 
     def select_rarity(self, rarity):
+        if rarity == self.rarity:
+            return
         self.filters[self.rarity].configure(style="TButton")
         self.rarity = rarity
         self.filters[rarity].configure(style="Primary.TButton")
+        self.preferences.set("catalog.rarity", rarity)
         self.draw()
 
     def select_sort(self, position):
@@ -234,6 +242,7 @@ class CatalogTab(ttk.Frame):
                 self.sort_boxes[other].current(previous)
                 break
         self.sort_order[position] = chosen
+        self.preferences.set("catalog.sort_order", self.sort_order.copy())
         self.draw()
 
     def refresh_periodically(self):

@@ -35,6 +35,7 @@ from PIL import ImageTk
 if not getattr(sys, "frozen", False):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from app_preferences import AppPreferences, valid_breed_priorities, valid_interval
 from catalog_tab import CatalogTab, catalog_art
 from color_tab import DRAWING_TOOLS, ColorTab
 from favorite_notifications import APP_ID, DEFAULT_NOTIFICATION_SETTINGS, flash_taskbar, notify_favorites
@@ -979,6 +980,7 @@ class Controller:
         self.connected = False
         self.incompatible = False
         self.run_id = uuid4().hex
+        self.preferences = preferences = AppPreferences(root, BRIDGE / "app-settings.json")
         self.notification_settings_path = BRIDGE / "notification-settings.json"
         self.notification_settings = DEFAULT_NOTIFICATION_SETTINGS.copy()
         try:
@@ -1043,9 +1045,9 @@ class Controller:
         tabs.pack(fill="both", expand=True, padx=12, pady=12)
         panel = ttk.Frame(tabs, padding=16)
         tabs.add(panel, text="자동화")
-        self.catalog_tab = catalog = CatalogTab(tabs, self.game_path, BRIDGE / "favorites.json")
+        self.catalog_tab = catalog = CatalogTab(tabs, self.game_path, BRIDGE / "favorites.json", preferences)
         season = SeasonTab(
-            tabs, self.game_path, catalog, ready_enabled=self.notification_settings["season_ready"],
+            tabs, self.game_path, catalog, preferences, ready_enabled=self.notification_settings["season_ready"],
             save_ready=self.save_season_notification, notify_ready=self.send_season_notifications,
         )
         tabs.add(season, text="시즌합성")
@@ -1105,17 +1107,19 @@ class Controller:
             line = tk.Frame(parent, bg=WATER if major else PANEL,
                             height=2 if major else 1, width=1 if major else 265)
             line.pack(anchor="w", fill="x" if major else "none", pady=(2, 4))
-        self.breed_enabled = tk.BooleanVar(value=True)
-        self.upgrade_enabled = tk.BooleanVar(value=True)
-        self.merge_enabled = tk.BooleanVar(value=False)
-        self.same_breed = tk.BooleanVar(value=False)
-        self.same_breed_stars = tk.BooleanVar(value=False)
-        self.breed_star_flags = [tk.BooleanVar(value=True) for _ in range(6)]
-        self.same_merge = tk.BooleanVar(value=True)
-        self.same_merge_stars = tk.BooleanVar(value=True)
-        self.merge_filters = [tk.BooleanVar(value=True) for _ in range(4)]
-        self.merge_rarities = [tk.BooleanVar(value=True) for _ in range(5)]
-        self.merge_star_flags = [tk.BooleanVar(value=True) for _ in range(5)]
+        self.breed_enabled = preferences.checkbox("breed.enabled", True)
+        self.upgrade_enabled = preferences.checkbox("tank.enabled", True)
+        self.merge_enabled = preferences.checkbox("merge.enabled", False)
+        self.same_breed = preferences.checkbox("breed.same_rarity", False)
+        self.same_breed_stars = preferences.checkbox("breed.same_stars", False)
+        self.breed_star_flags = [preferences.checkbox(f"breed.stars.{grade}", True) for grade in range(6)]
+        self.same_merge = preferences.checkbox("merge.same_rarity", True)
+        self.same_merge_stars = preferences.checkbox("merge.same_stars", True)
+        self.merge_filters = [preferences.checkbox(f"merge.{option}", True) for option in (
+            "zero_breeds_only", "exclude_placed", "exclude_season", "exclude_season_materials",
+        )]
+        self.merge_rarities = [preferences.checkbox(f"merge.rarity.{rarity}", True) for rarity in range(1, 6)]
+        self.merge_star_flags = [preferences.checkbox(f"merge.stars.{grade}", True) for grade in range(1, 6)]
         self.merge_exclusions = None
         self.merge_exclusions_key = None
         for label, flag, sprite in (("교배 자동화", self.breed_enabled, "Icon_BreedHeart"),
@@ -1153,7 +1157,7 @@ class Controller:
             button.grid(row=0, column=column, sticky="ew", padx=(0, 6) if column == 0 else (6, 0))
             option_buttons.append(button)
         show_options(breed_options)
-        self.flags = [tk.BooleanVar(value=True) for _ in RARITIES]
+        self.flags = [preferences.checkbox(f"breed.rarity.{rarity}", True) for rarity in range(len(RARITIES))]
         self.build_rarity_checks(
             self.option_section(breed_options, "교배 허용 희귀도 · 두 부모 모두 적용"), self.flags,
         )
@@ -1180,8 +1184,8 @@ class Controller:
                             command=self.update_modes).pack(side="left", padx=(0, 8))
         priority = self.option_section(breed_options, "교배 우선순위")
         labels = ("희귀도 높은 순", "희귀도 낮은 순", "별 등급 높은 순", "별 등급 낮은 순",
-                  "남은 교배 적은 순", "남은 교배 많은 순")
-        self.breed_priorities = [0, 2, 4]
+                  "남은 교배 적은 순", "남은 교배 많은 순", "시즌합성 재료 우선")
+        self.breed_priorities = preferences.get("breed.priorities", [0, 2, 4], valid_breed_priorities).copy()
         priority_boxes = []
 
         def select_priority(position):
@@ -1193,6 +1197,7 @@ class Controller:
                     priority_boxes[other].current(previous)
                     break
             self.breed_priorities[position] = chosen
+            preferences.set("breed.priorities", self.breed_priorities.copy())
             self.update_modes()
 
         for position, choice in enumerate(self.breed_priorities):
@@ -1205,9 +1210,13 @@ class Controller:
         divider(major=True)
         controls = ttk.Frame(panel)
         controls.pack(anchor="w", pady=10)
-        self.interval = tk.StringVar(value="10")
+        self.interval = tk.StringVar(value=str(preferences.get("automation.interval", 10, valid_interval)))
         ttk.Label(controls, text="교배·합성 간격 (초)", style="Section.TLabel").pack(side="left")
-        ttk.Spinbox(controls, textvariable=self.interval, width=5, from_=1, to=3600).pack(side="left", padx=6)
+        interval_input = ttk.Spinbox(controls, textvariable=self.interval, width=5, from_=1, to=3600,
+                                    command=self.remember_interval)
+        interval_input.pack(side="left", padx=6)
+        interval_input.bind("<FocusOut>", self.remember_interval, add="+")
+        interval_input.bind("<Return>", self.remember_interval, add="+")
         self.start_button = ttk.Button(controls, text="자동화 시작", command=self.start,
                                        style="Primary.TButton")
         self.start_button.pack(side="left", padx=4)
@@ -1217,7 +1226,7 @@ class Controller:
         history_heading = ttk.Frame(panel)
         history_heading.pack(fill="x", pady=(6, 4))
         ttk.Label(history_heading, text="자동화 기록", style="Section.TLabel").pack(side="left")
-        self.results_only = tk.BooleanVar(value=False)
+        self.results_only = preferences.checkbox("history.results_only", False)
         ttk.Checkbutton(history_heading, text="교배·합성 결과만 보기", variable=self.results_only,
                         style="Ocean.TCheckbutton", command=lambda: self.refresh_log(force_history=True)).pack(
                             side="right",
@@ -1302,6 +1311,8 @@ class Controller:
         status_label.pack(side="left", fill="x", expand=True, padx=(10, 8))
         self.show_update_button()
         self.check_update(automatic=True)
+        if self.preferences.status.get():
+            ttk.Label(panel, textvariable=self.preferences.status, wraplength=355).pack(anchor="w", pady=(6, 0))
 
 
     def save_notification_settings(self, settings, parent):
@@ -1366,7 +1377,8 @@ class Controller:
         zero, placed, season, materials = (flag.get() for flag in self.merge_filters)
         game = Path(self.game_path.get())
         season_ids, material_ids = [], None
-        if self.merge_enabled.get() and (season or materials):
+        material_season = None
+        if (self.merge_enabled.get() and (season or materials)) or 6 in self.breed_priorities:
             info = (game / "PCFish_Data/resources.assets").stat()
             key = game, info.st_mtime_ns, info.st_size
             if key != self.merge_exclusions_key:
@@ -1376,6 +1388,7 @@ class Controller:
             current = active_merge_season(game)
             if current is not None:
                 material_ids = by_season.get(current) if current else []
+                material_season = current
         return {
             "Breed": self.breed_enabled.get(), "TankUpgrade": self.upgrade_enabled.get(),
             "AutoMerge": self.merge_enabled.get(), "SameBreedRarity": self.same_breed.get(),
@@ -1383,6 +1396,8 @@ class Controller:
             "BreedStars": [i for i, flag in enumerate(self.breed_star_flags) if flag.get()],
             "StarsFirst": self.breed_priorities[0] // 2 == 1,
             "BreedPriorities": self.breed_priorities.copy(),
+            "BreedMaterialSeason": material_season,
+            "BreedSeasonMaterials": material_ids if 6 in self.breed_priorities else None,
             "Rarities": [i for i, flag in enumerate(self.flags) if flag.get()],
             "Merge": {"SameRarity": self.same_merge.get(), "SameStars": self.same_merge_stars.get(),
                       "ZeroBreeds": zero,
@@ -1732,6 +1747,14 @@ class Controller:
                     raise
                 time.sleep(delay)
 
+    def remember_interval(self, _event=None):
+        try:
+            interval = int(self.interval.get())
+        except ValueError:
+            return
+        if valid_interval(interval) and interval != self.preferences.get("automation.interval", 10, valid_interval):
+            self.preferences.set("automation.interval", interval)
+
     def start(self):
         try:
             modes = self.mode_settings()
@@ -1743,11 +1766,12 @@ class Controller:
             return
         try:
             interval = int(self.interval.get()) if modes["Breed"] or modes["AutoMerge"] else 10
-            if not 1 <= interval <= 3600:
+            if not valid_interval(interval):
                 raise ValueError
         except ValueError:
             self.status.set("1~3600초 사이의 간격을 입력하세요.")
             return
+        self.remember_interval()
         self.run_id = uuid4().hex
         self.command = {"RunId": self.run_id, "Enabled": True, "Interval": interval, **modes}
         self.tick_status()
@@ -1824,6 +1848,8 @@ class Controller:
         self.tick_status()
 
     def close(self):
+        self.remember_interval()
+        self.preferences.flush(retry=False)
         self.launch_cancelled.set()
         if self.pending_update is not None:
             staged = self.pending_update
@@ -1897,11 +1923,15 @@ class Controller:
                     self.connection_deadline = None
                     self.launch_notice = ""
                     if self.command:
-                        if self.command.get("AutoMerge") and self.command.get("Merge", {}).get("ExcludeSeasonMaterials"):
+                        if (6 in self.command.get("BreedPriorities", [])
+                                or (self.command.get("AutoMerge")
+                                    and self.command.get("Merge", {}).get("ExcludeSeasonMaterials"))):
                             try:
                                 self.command.update(self.mode_settings())
                             except (OSError, ValueError):
                                 self.command["Merge"]["SeasonMaterials"] = None
+                                self.command["BreedMaterialSeason"] = None
+                                self.command["BreedSeasonMaterials"] = None
                         try:
                             self.write(self.command)
                         except OSError:
