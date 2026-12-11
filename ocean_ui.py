@@ -141,6 +141,48 @@ def ocean_style(root):
     ]})])
 
 
+def game_tab_metrics(notebook):
+    """Measure fixed-size game tabs once, rather than scan each resize pixel."""
+    tabs = notebook.tabs()
+    signature = (tuple((tab, notebook.tab(tab, "text")) for tab in tabs),
+                 str(notebook.tk.call("tk", "scaling")))
+    cached = getattr(notebook, "_game_tab_metrics", None)
+    if cached is not None and cached[0] == signature:
+        return cached[1]
+    bounds = {}
+    gap = 0
+    for x in range(notebook.winfo_width()):
+        element = notebook.identify(x, 10)
+        if not element:
+            gap += 1
+            if bounds and len(bounds) == len(tabs) and gap > 8:
+                break
+            continue
+        gap = 0
+        try:
+            index = notebook.index(f"@{x},10")
+        except tk.TclError:
+            continue
+        if index not in bounds:
+            bounds[index] = [x, x + 1, 10]
+        else:
+            bounds[index][1] = x + 1
+    for index, bound in bounds.items():
+        x = (bound[0] + bound[1]) // 2
+        y = 10
+        while y < 64:
+            try:
+                if notebook.index(f"@{x},{y}") != index:
+                    break
+            except tk.TclError:
+                break
+            y += 1
+        bound[2] = y
+    if len(bounds) == len(tabs):
+        notebook._game_tab_metrics = (signature, bounds)
+    return bounds
+
+
 def game_notebook_frame(root, source, notebook):
     style = ttk.Style(root)
     width, height = source.width(), source.height()
@@ -187,23 +229,11 @@ def game_notebook_frame(root, source, notebook):
             seam.place_forget()
             return
         index = notebook.index(selected_tab)
-        # ttk does not expose tab bounds through bbox on Windows.
-        positions = [(x, notebook.identify(x, 10)) for x in range(notebook.winfo_width())]
-        pixels = [x for x, element in positions
-                  if element and notebook.index(f"@{x},10") == index]
-        if not pixels:
+        bounds = game_tab_metrics(notebook).get(index)
+        if bounds is None:
             seam.place_forget()
             return
-        x = pixels[0]
-        right = pixels[-1] + 1
-        y = 10
-        while y < notebook.winfo_height():
-            try:
-                if notebook.index(f"@{(x + right) // 2},{y}") != index:
-                    break
-            except tk.TclError:
-                break
-            y += 1
+        x, right, y = bounds
         seam.place(x=x + 3, y=y - 5, width=max(1, right - x - 6), height=14)
         seam.lift()
 

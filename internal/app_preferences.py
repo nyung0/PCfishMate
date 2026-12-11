@@ -16,7 +16,7 @@ def valid_sort_order(value, max_choice=5):
 
 
 def valid_breed_priorities(value):
-    return (type(value) is list and len(value) in (3, 4)
+    return (type(value) is list and len(value) <= 4
             and all(type(choice) is int and 0 <= choice <= 6 for choice in value)
             and len({choice // 2 for choice in value}) == len(value))
 

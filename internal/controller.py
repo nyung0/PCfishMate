@@ -37,6 +37,7 @@ if not getattr(sys, "frozen", False):
 
 from app_preferences import AppPreferences, valid_breed_priorities, valid_interval
 from catalog_tab import CatalogTab, catalog_art
+from christmas_theme import ChristmasTheme
 from color_tab import DRAWING_TOOLS, ColorTab
 from favorite_notifications import APP_ID, DEFAULT_NOTIFICATION_SETTINGS, flash_taskbar, notify_favorites
 from game_update_check import GameUpdateCheck, check_game_assets, game_startup_message
@@ -1108,6 +1109,7 @@ class Controller:
             game_notebook_frame(root, frame, tabs)
         if settings_icon := self.automation_images.get("Icon_Config"):
             self.settings_button.configure(image=settings_icon, text="")
+        self.christmas_theme = ChristmasTheme(tabs, title_bar, game)
         self.heart_images = {
             filled: self.automation_images.get(name)
             for filled, name in ((True, "Icon_BreedCountOn"), (False, "Icon_BreedCountOff"))
@@ -1196,38 +1198,50 @@ class Controller:
                             command=self.update_modes).pack(side="left", padx=(0, 8))
         priority = self.option_section(breed_options, "교배 우선순위")
         labels = ("희귀도 높은 순", "희귀도 낮은 순", "별 등급 높은 순", "별 등급 낮은 순",
-                  "남은 교배 적은 순", "남은 교배 많은 순", "시즌합성 재료 우선")
+                  "남은 교배 적은 순", "남은 교배 많은 순", "시즌합성 재료 우선", "선택 안 함")
         self.breed_priorities = preferences.get("breed.priorities", [0, 2, 4, 6], valid_breed_priorities).copy()
-        if len(self.breed_priorities) == 3:
-            used = {choice // 2 for choice in self.breed_priorities}
-            self.breed_priorities.append(next(choice for choice in (0, 2, 4, 6) if choice // 2 not in used))
-            preferences.set("breed.priorities", self.breed_priorities.copy())
         priority.pack_configure(fill="x")
         priority_boxes = []
 
+        def refresh_priorities():
+            for index, box in enumerate(priority_boxes):
+                box.current(self.breed_priorities[index] if index < len(self.breed_priorities) else 7)
+                box.configure(state="readonly" if index <= len(self.breed_priorities) else "disabled")
+
         def select_priority(position):
             chosen = priority_boxes[position].current()
-            previous = self.breed_priorities[position]
-            for other, value in enumerate(self.breed_priorities):
-                if other != position and value // 2 == chosen // 2:
-                    self.breed_priorities[other] = previous
-                    priority_boxes[other].current(previous)
-                    break
-            self.breed_priorities[position] = chosen
+            if position > len(self.breed_priorities) or not 0 <= chosen < len(labels):
+                refresh_priorities()
+                return
+            if chosen == 7:
+                del self.breed_priorities[position:]
+            elif position == len(self.breed_priorities):
+                if any(value // 2 == chosen // 2 for value in self.breed_priorities):
+                    refresh_priorities()
+                    return
+                self.breed_priorities.append(chosen)
+            else:
+                previous = self.breed_priorities[position]
+                for other, value in enumerate(self.breed_priorities):
+                    if other != position and value // 2 == chosen // 2:
+                        self.breed_priorities[other] = previous
+                        break
+                self.breed_priorities[position] = chosen
+            refresh_priorities()
             preferences.set("breed.priorities", self.breed_priorities.copy())
             self.update_modes()
 
-        for position, choice in enumerate(self.breed_priorities):
+        for position in range(4):
             priority.columnconfigure(position, weight=1, uniform="breed-priorities")
             group = ttk.Frame(priority)
             group.grid(row=0, column=position, sticky="ew", padx=(0, 8) if position < 3 else 0)
             group.columnconfigure(1, weight=1)
             ttk.Label(group, text=f"{position + 1}순위").grid(row=0, column=0, padx=(0, 4))
             box = ttk.Combobox(group, state="readonly", width=13, values=labels)
-            box.current(choice)
             box.bind("<<ComboboxSelected>>", lambda _, index=position: select_priority(index))
             box.grid(row=0, column=1, sticky="ew")
             priority_boxes.append(box)
+        refresh_priorities()
         divider(major=True)
         controls = ttk.Frame(panel)
         controls.pack(anchor="w", pady=10)
@@ -1415,7 +1429,7 @@ class Controller:
             "AutoMerge": self.merge_enabled.get(), "SameBreedRarity": self.same_breed.get(),
             "SameBreedStars": self.same_breed_stars.get(),
             "BreedStars": [i for i, flag in enumerate(self.breed_star_flags) if flag.get()],
-            "StarsFirst": self.breed_priorities[0] // 2 == 1,
+            "StarsFirst": bool(self.breed_priorities) and self.breed_priorities[0] // 2 == 1,
             "BreedPriorities": self.breed_priorities.copy(),
             "BreedMaterialSeason": material_season,
             "BreedSeasonMaterials": material_ids if 6 in self.breed_priorities else None,

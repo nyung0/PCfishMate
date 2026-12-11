@@ -8,7 +8,7 @@ using BepInEx.Configuration;
 using BepInEx.Unity.IL2CPP;
 using HarmonyLib;
 
-[BepInPlugin("pcfish.helper.internal", "PC Fish Internal Breeding", "0.3.5")]
+[BepInPlugin("pcfish.helper.internal", "PC Fish Internal Breeding", "0.3.6")]
 public sealed class Plugin : BasePlugin
 {
     private const BindingFlags Members = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
@@ -794,7 +794,7 @@ public sealed class Plugin : BasePlugin
             : grades.Value.Split(',').Select(value => int.TryParse(value, out int rank) ? rank : -1).ToHashSet();
         var now = DateTimeOffset.UtcNow;
         var priorities = bridgeEnabled ? command?.BreedPriorities : null;
-        if (priorities is null || (priorities.Length != 3 && priorities.Length != 4)
+        if (priorities is null || priorities.Length > 4
             || priorities.Any(value => value < 0 || value > 6)
             || priorities.Select(value => value / 2).Distinct().Count() != priorities.Length)
             priorities = bridgeEnabled && command?.StarsFirst == true ? new[] { 2, 0 } : new[] { 0, 2 };
@@ -842,7 +842,8 @@ public sealed class Plugin : BasePlugin
             };
             ordered = ordered is null ? candidates.OrderBy(Key) : ordered.ThenBy(Key);
         }
-        return ordered!.DistinctBy(item => item.Id).Select(item => (item.Id, item.Rarity, item.Stars));
+        return (ordered ?? candidates.AsEnumerable()).DistinctBy(item => item.Id)
+            .Select(item => (item.Id, item.Rarity, item.Stars));
     }
 
     private (int? Count, int? Max, long? NextAt) ReadHeartStatus()
