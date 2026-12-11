@@ -256,18 +256,30 @@ def repair_unity_cache(game):
         ensure_unity_archive(archive)
 
 
-def ensure_unity_archive(archive):
+def ensure_unity_archive(archive, source=None):
     if valid_unity_archive(archive):
         return
     archive.parent.mkdir(parents=True, exist_ok=True)
     staged = archive.with_name(f"{archive.name}.{uuid4().hex}.tmp")
-    bundled = installer_asset(archive.name)
+    bundled = source if source is not None and valid_unity_archive(source) else installer_asset(archive.name)
     try:
         if bundled.is_file():
             shutil.copyfile(bundled, staged)
         else:
-            with urlopen(UNITY_LIBRARIES + archive.name, timeout=20) as response, staged.open("xb") as output:
-                shutil.copyfileobj(response, output)
+            url = UNITY_LIBRARIES + archive.name
+            request = Request(url, headers={"User-Agent": APP_NAME})
+            try:
+                try:
+                    with urlopen(request, timeout=20) as response, staged.open("xb") as output:
+                        shutil.copyfileobj(response, output)
+                except OSError as error:
+                    if not certificate_error(error):
+                        raise
+                    windows_https(url, timeout=20, output=staged)
+            except PermissionError:
+                raise
+            except OSError as error:
+                raise OSError(f"Unity {archive.stem} 라이브러리를 받지 못했어요 · {error}") from error
         if not valid_unity_archive(staged):
             raise ValueError("Unity 라이브러리 ZIP 검증에 실패했습니다. 잠시 후 다시 설치하세요.")
         if archive.exists():
@@ -370,7 +382,7 @@ def prepare_build_cache(game, state):
                                                         "BepInEx/core/BepInEx.Unity.IL2CPP.dll"))]
     key = sha256("\n".join(inputs).encode()).hexdigest()[:24]
     cache = BRIDGE / "game-interop" / key
-    ensure_unity_archive(cache / "unity-libs" / f"{version}.zip")
+    ensure_unity_archive(cache / "unity-libs" / f"{version}.zip", source=unity_cache_archive(game))
     return cache
 
 

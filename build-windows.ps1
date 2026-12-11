@@ -51,6 +51,10 @@ try {
     $expected = '2BA752C2CA15CDBF780B123A3F335B745F1DE14A15C3967211E1E58BED0FCFA5'
     if ((Get-FileHash build/6000.0.76.zip -Algorithm SHA256).Hash -ne $expected) { throw 'Unexpected Unity library archive hash' }
 
+    Invoke-WebRequest 'https://unity.bepinex.dev/libraries/6000.0.85.zip' -OutFile build/6000.0.85.zip
+    $expected = '0CDABC6EA1667F9525B710F042E1556A7A93C561E7592EDE9063D8DD5C9CB5A8'
+    if ((Get-FileHash build/6000.0.85.zip -Algorithm SHA256).Hash -ne $expected) { throw 'Unexpected Unity library archive hash' }
+
     $core = (Resolve-Path build/loader/BepInEx/core).Path
     dotnet build internal/PCFishInternal.csproj -c Release "-p:BepInExCore=$core" -o build/plugin
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -65,7 +69,7 @@ try {
     if ($source -notmatch '(?m)^    AudioClipConverter,\r?$') { throw 'Unexpected UnityPy export layout' }
     $source -replace '(?m)^    (AudioClipConverter|"AudioClipConverter"),\r?\n', '' |
         Set-Content $exports -Encoding utf8NoBOM
-    python -m PyInstaller --paths . --icon internal/pcfish.ico --add-data 'internal/pcfish.ico:.' --add-data 'internal/pcfish-badge.png:.' --add-data 'internal/color-tools:color-tools' --collect-data UnityPy --collect-data archspec --exclude-module fmod_toolkit --exclude-module pyfmodex --noconfirm --onefile --windowed --name PCfishMate --add-data 'internal/release-version.txt:.' --add-data 'build/6000.0.76.zip:.' --add-data 'build/loader.zip:.' --add-data 'build/plugin/PCFishInternal.dll:.' internal/controller.py
+    python -m PyInstaller --paths . --icon internal/pcfish.ico --add-data 'internal/pcfish.ico:.' --add-data 'internal/pcfish-badge.png:.' --add-data 'internal/color-tools:color-tools' --collect-data UnityPy --collect-data archspec --exclude-module fmod_toolkit --exclude-module pyfmodex --noconfirm --onefile --windowed --name PCfishMate --add-data 'internal/release-version.txt:.' --add-data 'build/6000.0.76.zip:.' --add-data 'build/6000.0.85.zip:.' --add-data 'build/loader.zip:.' --add-data 'build/plugin/PCFishInternal.dll:.' internal/controller.py
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
     $archive = python -m PyInstaller.utils.cliutils.archive_viewer --list dist/PCfishMate.exe
     if ($LASTEXITCODE -or !($archive -match 'pcfish\.ico') -or !($archive -match 'pcfish-badge\.png') -or !($archive -match 'release-version\.txt')) {
